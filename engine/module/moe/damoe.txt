@@ -1,0 +1,274 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# ==========================================
+# 0. 辅助模块 (Loss & Utils)
+#    从 loss.py 和原 utils 移植，确保单文件独立运行
+# ==========================================
+
+def get_safe_groups(channels: int, desired_groups: int = 8) -> int:
+    groups = min(desired_groups, channels)
+    while channels % groups != 0:
+        groups -= 1
+    return max(1, groups)
+
+class MoELoss(nn.Module):
+    """
+    [移植自 loss.py]
+    计算 MoE 的辅助损失：负载均衡损失 (Load Balancing) + Z-Loss
+    """
+    def __init__(self, balance_loss_coeff=0.01, z_loss_coeff=1e-3, num_experts=4, top_k=2):
+        super().__init__()
+        self.balance_loss_coeff = balance_loss_coeff
+        self.z_loss_coeff = z_loss_coeff
+        self.num_experts = num_experts
+        self.top_k = top_k
+
+    def forward(self, router_probs, router_logits, expert_indices):
+        # 1) Load Balancing Loss
+        importance = router_probs.mean(dim=0)
+        usage_mask = torch.zeros_like(router_probs)
+        for k in range(self.top_k):
+            usage_mask.scatter_(1, expert_indices[:, k].unsqueeze(1), 1.0)
+        usage = usage_mask.mean(dim=0)
+        
+        balance_loss = self.num_experts * torch.sum(importance * usage.detach())
+        
+        # 2) Z-Loss (数值稳定性)
+        z_loss = torch.mean(torch.logsumexp(router_logits, dim=1)**2)
+        
+        return (self.balance_loss_coeff * balance_loss) + (self.z_loss_coeff * z_loss)
+
+# ==========================================
+# 1. 改进的专家模块 (针对小目标)
+#    替代原 experts.py
+# ==========================================
+
+class CoordinateAttentionExpert(nn.Module):
+    """
+    [Expert B] 坐标注意力专家 (修复版)
+    修复了输入输出通道不一致时的维度匹配问题。
+    逻辑：Input(256) -> Project(128) -> Coordinate Attention(128) -> Output(128)
+    """
+    def __init__(self, inp, oup, groups=32):
+        super().__init__()
+        
+        # 1. 维度对齐层：如果输入!=输出，先用 1x1 卷积降维/升维
+        self.align_conv = nn.Sequential(
+            nn.Conv2d(inp, oup, 1, bias=False),
+            nn.BatchNorm2d(oup),
+            nn.SiLU(inplace=True)
+        ) if inp != oup else nn.Identity()
+
+        # 2. 注意力计算 (基于输出通道 oup)
+        self.pool_h = nn.AdaptiveAvgPool2d((None, 1))
+        self.pool_w = nn.AdaptiveAvgPool2d((1, None))
+
+        mip = max(8, oup // 32) # 使用 oup 计算中间层
+
+        self.conv1 = nn.Conv2d(oup, mip, kernel_size=1, stride=1, padding=0)
+        self.bn1 = nn.BatchNorm2d(mip)
+        self.act = nn.SiLU(inplace=True)
+        
+        self.conv_h = nn.Conv2d(mip, oup, kernel_size=1, stride=1, padding=0)
+        self.conv_w = nn.Conv2d(mip, oup, kernel_size=1, stride=1, padding=0)
+        
+    def forward(self, x):
+        # [关键修复] 先将输入投影到目标维度 [B, 256, H, W] -> [B, 128, H, W]
+        x = self.align_conv(x)
+        identity = x
+        
+        n, c, h, w = x.size()
+        x_h = self.pool_h(x)
+        x_w = self.pool_w(x).permute(0, 1, 3, 2)
+
+        y = torch.cat([x_h, x_w], dim=2)
+        y = self.conv1(y)
+        y = self.bn1(y)
+        y = self.act(y)
+        
+        x_h, x_w = torch.split(y, [h, w], dim=2)
+        x_w = x_w.permute(0, 1, 3, 2)
+
+        a_h = self.conv_h(x_h).sigmoid()
+        a_w = self.conv_w(x_w).sigmoid()
+
+        # 现在 identity(128) * a_h(128) 维度匹配
+        out = identity * a_h * a_w
+        return out
+
+class DilatedContextExpert(nn.Module):
+    """
+    [Expert C] 空洞卷积专家
+    作用：扩大感受野但不模糊小目标边缘 (无下采样)
+    """
+    def __init__(self, in_channels, out_channels, kernel_size=3, dilation=2):
+        super().__init__()
+        padding = (kernel_size - 1) * dilation // 2
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size, 
+                      padding=padding, dilation=dilation, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels)
+        )
+
+    def forward(self, x):
+        return self.conv(x)
+
+class LocalDetailExpert(nn.Module):
+    """
+    [Expert A] 局部细节专家
+    作用：保留高频纹理特征
+    """
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, 3, padding=1, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels)
+        )
+    def forward(self, x):
+        return self.conv(x)
+
+# ==========================================
+# 2. 改进的路由模块 (Fine-Grained)
+#    替代原 routers.py
+# ==========================================
+
+class FineGrainedRouter(nn.Module):
+    """
+    [Router] 细粒度路由器
+    改进：移除 pool_scale=8，改为 stride=2，防止小目标在路由阶段消失。
+    """
+    def __init__(self, in_channels, num_experts, top_k=2, noise_std=1.0, training=True):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.noise_std = noise_std
+        
+        # 压缩通道以减少计算量
+        reduced_channels = max(in_channels // 4, 16)
+        
+        self.router_net = nn.Sequential(
+            # 仅使用 stride=2，保留 1/2 的空间分辨率用于决策
+            nn.Conv2d(in_channels, reduced_channels, 3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(get_safe_groups(reduced_channels, 4), reduced_channels),
+            nn.SiLU(inplace=True),
+            # 全局池化聚合
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(reduced_channels, num_experts, 1, bias=True)
+        )
+        self.softmax = nn.Softmax(dim=1)
+
+    def forward(self, x):
+        logits = self.router_net(x) # [B, E, 1, 1]
+        logits = logits.view(x.shape[0], self.num_experts) # [B, E]
+
+        if self.training and self.noise_std > 0:
+            logits = logits + torch.randn_like(logits) * self.noise_std
+
+        probs = self.softmax(logits)
+        topk_vals, topk_indices = torch.topk(probs, self.top_k, dim=1)
+        topk_vals = topk_vals / (topk_vals.sum(dim=1, keepdim=True) + 1e-8)
+        
+        loss_dict = {}
+        if self.training:
+            loss_dict['router_logits'] = logits
+            loss_dict['router_probs'] = probs
+            loss_dict['topk_indices'] = topk_indices
+            
+        return topk_vals, topk_indices, loss_dict
+
+# ==========================================
+# 3. 主模块 (集成入口)
+#    替代原 moe_module.py 中的 OptimizedMOEImproved
+# ==========================================
+
+class DetailAwareMoE(nn.Module):
+    def __init__(
+        self, 
+        in_channels: int, 
+        out_channels: int, 
+        num_experts: int = 4, 
+        top_k: int = 2,
+        balance_loss_coeff: float = 0.01,
+        router_z_loss_coeff: float = 1e-3
+    ):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.out_channels = out_channels
+        
+        # 初始化 Router
+        self.router = FineGrainedRouter(in_channels, num_experts, top_k=top_k)
+        
+        # 初始化 Experts
+        self.experts = nn.ModuleList()
+        self.experts.append(LocalDetailExpert(in_channels, out_channels))
+        self.experts.append(CoordinateAttentionExpert(in_channels, out_channels))
+        self.experts.append(DilatedContextExpert(in_channels, out_channels, dilation=2))
+        for _ in range(num_experts - 3):
+            self.experts.append(LocalDetailExpert(in_channels, out_channels))
+
+        # 共享路径
+        self.shared_conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.SiLU(inplace=True)
+        )
+        
+        # 初始化 Loss 计算器 (内部集成)
+        self.moe_loss_fn = MoELoss(balance_loss_coeff, router_z_loss_coeff, num_experts, top_k)
+        self.aux_loss = torch.tensor(0.0)
+
+    def forward(self, x):
+        B, C, H, W = x.shape
+        
+        # 1. 路由
+        routing_weights, routing_indices, loss_dict = self.router(x)
+        
+        # 2. 共享特征
+        shared_out = self.shared_conv(x)
+        
+        # 3. 专家特征计算 (Sparse)
+        expert_output = torch.zeros(B, self.out_channels, H, W, device=x.device, dtype=x.dtype)
+        indices_flat = routing_indices.view(B, self.top_k)
+        weights_flat = routing_weights.view(B, self.top_k)
+        
+        for i in range(self.num_experts):
+            mask = (indices_flat == i)
+            if mask.any():
+                batch_idx, k_idx = torch.where(mask)
+                sub_input = x[batch_idx]
+                sub_out = self.experts[i](sub_input)
+                w = weights_flat[batch_idx, k_idx].view(-1, 1, 1, 1)
+                expert_output.index_add_(0, batch_idx, sub_out * w)
+        
+        final_output = shared_out + expert_output
+        
+        # 4. 计算并存储 Loss (训练时)
+        if self.training and loss_dict:
+            self.aux_loss = self.moe_loss_fn(
+                loss_dict['router_probs'], 
+                loss_dict['router_logits'], 
+                loss_dict['topk_indices']
+            )
+        else:
+            self.aux_loss = torch.tensor(0.0, device=x.device)
+            
+        return final_output
+
+if __name__ == "__main__":
+    # 测试代码
+    model = DetailAwareMoE(in_channels=64, out_channels=128).cuda()
+    dummy_input = torch.randn(2, 64, 64, 64).cuda()
+    output = model(dummy_input)
+    print(f"Output shape: {output.shape}")
+    if model.training:
+        print(f"Aux Loss: {model.aux_loss.item()}")
